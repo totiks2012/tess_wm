@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +95,156 @@ func TestIsShellProgram(t *testing.T) {
 		if isShellProgram(s) {
 			t.Errorf("isShellProgram(%q) = true, want false", s)
 		}
+	}
+}
+
+func TestIsTransientSelector(t *testing.T) {
+	for _, s := range []string{"fzf", "/usr/bin/fzf", "FZF", "fzf-tmux", "sk", "fzy", "percol"} {
+		if !isTransientSelector(s) {
+			t.Errorf("isTransientSelector(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"bash", "afm", "opencode", "vim", "sleep"} {
+		if isTransientSelector(s) {
+			t.Errorf("isTransientSelector(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestUnwrapScriptArgv(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"me wrapper", []string{"bash", "/root/.local/bin/me/me", "int"}, []string{"/root/.local/bin/me/me", "int"}},
+		{"login shell wrapper", []string{"-bash", "/tmp/x.sh"}, []string{"/tmp/x.sh"}},
+		{"plain interactive shell", []string{"bash"}, nil},
+		{"shell -c is not a script", []string{"sh", "-c", "sleep 30"}, nil},
+		{"real program untouched", []string{"afm"}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := unwrapScriptArgv(c.in)
+			if len(got) != len(c.want) {
+				t.Fatalf("unwrapScriptArgv(%v) = %v, want %v", c.in, got, c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Fatalf("unwrapScriptArgv(%v) = %v, want %v", c.in, got, c.want)
+				}
+			}
+		})
+	}
+}
+
+// selectorFixture creates an isolated sandbox with a real binary named `fzf`
+// (a copy of tail that blocks) and an executable wrapper script named `me`
+// that launches it. Nothing is written outside the sandbox and the fake fzf is
+// reachable only through the wrapper's PATH.
+func selectorFixture(t *testing.T) (base, mePath string) {
+	t.Helper()
+	tail, err := exec.LookPath("tail")
+	if err != nil {
+		t.Skip("tail not found")
+	}
+	base, err = os.MkdirTemp("/tmp/opencode", "tess-selector-")
+	if err != nil {
+		base = t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "fzf"), data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mePath = filepath.Join(base, "me")
+	script := "#!/usr/bin/env bash\nPATH=\"" + binDir + ":$PATH\"\nfzf -f /dev/null\n"
+	if err := os.WriteFile(mePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return base, mePath
+}
+
+// TestForegroundRemembersSelectorWrapper proves that a `me int`-style wrapper
+// (a script that opens fzf) is remembered as the wrapper command, not as the
+// selector's unreplayable argv (temp files, pipes, --bind callbacks).
+func TestForegroundRemembersSelectorWrapper(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found")
+	}
+	base, mePath := selectorFixture(t)
+
+	app := tview.NewApplication()
+	sw, err := newShellWindow(app, base, nil, func() bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw.close()
+
+	if _, err := sw.ptmx.Write([]byte(mePath + " int\r")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		argv, cwd, atPrompt := sw.Foreground()
+		if !atPrompt && len(argv) >= 2 && argv[0] == mePath && argv[1] == "int" {
+			if cwd != base {
+				t.Fatalf("wrapper cwd = %q, want %q", cwd, base)
+			}
+			_, _ = sw.ptmx.Write([]byte{0x03}) // stop the fixture job
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wrapper not remembered: argv=%v cwd=%q atPrompt=%v; buffer:\n%s",
+				argv, cwd, atPrompt, shellBufferText(sw))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestForegroundDirectSelectorIsNotReplayed proves that a bare `fzf` (no
+// wrapper) is not saved as a program: its argv cannot be replayed, so the
+// window is remembered as a plain shell in its directory.
+func TestForegroundDirectSelectorIsNotReplayed(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found")
+	}
+	base, _ := selectorFixture(t)
+
+	app := tview.NewApplication()
+	sw, err := newShellWindow(app, base, nil, func() bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw.close()
+
+	cmd := "PATH=\"" + filepath.Join(base, "bin") + ":$PATH\" fzf -f /dev/null\r"
+	if _, err := sw.ptmx.Write([]byte(cmd)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		argv, _, atPrompt := sw.Foreground()
+		if atPrompt {
+			if len(argv) != 0 {
+				t.Fatalf("at selector argv = %v, want none", argv)
+			}
+			_, _ = sw.ptmx.Write([]byte{0x03})
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bare selector must be reported as a prompt: argv=%v", argv)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

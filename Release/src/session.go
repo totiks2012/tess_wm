@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,6 +65,16 @@ func saveSession(path string, wins []SessionWindow) error {
 		b.WriteByte('\n')
 	}
 	return os.WriteFile(path, []byte(b.String()), 0o600)
+}
+
+// clearSession removes the saved workspace so the next tess_wm start opens
+// clean instead of auto-restoring old windows.
+func clearSession(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func loadSession(path string) ([]SessionWindow, error) {

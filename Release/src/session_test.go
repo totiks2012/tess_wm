@@ -132,6 +132,27 @@ func TestOpenProgramAtMissingBinary(t *testing.T) {
 	}
 }
 
+// TestOpenProgramAtRelativePath: a program started as "./cy" is saved with its
+// relative argv and live cwd; restoring it must resolve the path against that
+// cwd (exec.LookPath alone checks tess_wm's own directory and fails).
+func TestOpenProgramAtRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cy"), []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wm := newWM(tviewApp(), tview.NewBox())
+	defer wm.closeAll()
+	if !wm.openProgramAt([]string{"./cy"}, dir) {
+		t.Fatal("relative program in its saved dir must start")
+	}
+	wm.mu.Lock()
+	title := wm.wins[0].title
+	wm.mu.Unlock()
+	if title != "cy" {
+		t.Fatalf("window title = %q, want cy", title)
+	}
+}
+
 // TestWMSnapshotCapturesForegroundProgram proves F7's data path end-to-end: a
 // real `sleep` running in a shell window becomes a `prog` slot with its argv
 // and live cwd.
@@ -207,5 +228,21 @@ func TestWMRestoreProgramSlot(t *testing.T) {
 			t.Fatalf("restored program not detected: argv=%v cwd=%q atPrompt=%v", argv, cwd, atPrompt)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestClearSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.conf")
+	if err := saveSession(path, []SessionWindow{{Kind: kindShell, Path: "/tmp", Name: "shell"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearSession(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("session.conf must be removed: %v", err)
+	}
+	if err := clearSession(path); err != nil {
+		t.Fatalf("clearing an absent session must not fail: %v", err)
 	}
 }

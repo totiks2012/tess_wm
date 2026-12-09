@@ -81,10 +81,39 @@ func (wm *WM) openProgramAt(argv []string, dir string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	if _, err := exec.LookPath(argv[0]); err != nil {
+	prog := resolveProgramPath(argv[0], dir)
+	if prog == "" {
 		return false
 	}
-	return wm.openPTYWindowAt(programTitle(argv), argv, dir)
+	launch := append([]string{prog}, argv[1:]...)
+	return wm.openPTYWindowAt(programTitle(launch), launch, dir)
+}
+
+// resolveProgramPath validates argv[0] and resolves a relative path with a
+// separator ("./cy", "../bin/x") against the saved working directory. Plain
+// exec.LookPath would check tess_wm's own cwd instead of the program's saved
+// dir, so a relative program saved by F6 could never be restored. Bare names
+// (sleep, afm) are left untouched for LookPath/PATH.
+func resolveProgramPath(arg0, dir string) string {
+	if arg0 == "" {
+		return ""
+	}
+	if !filepath.IsAbs(arg0) && strings.ContainsRune(arg0, os.PathSeparator) && dir != "" {
+		candidate := filepath.Join(dir, arg0)
+		if isExecutableFile(candidate) {
+			return candidate
+		}
+	}
+	if _, err := exec.LookPath(arg0); err != nil {
+		return ""
+	}
+	return arg0
+}
+
+// isExecutableFile reports whether path is a regular executable file.
+func isExecutableFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
 }
 
 // openPTYWindowAt is the shared constructor for shell and program windows.
@@ -161,15 +190,39 @@ func (wm *WM) fKeyForceWMRead() bool {
 // FKeyModeLabel returns the short mode tag shown in window titles.
 func (wm *WM) FKeyModeLabel() string {
 	if wm.fKeyForceWMRead() {
-		return "F12: WM"
+		return "fkeys: WM"
 	}
-	return "F12: auto"
+	return "fkeys: auto"
+}
+
+// fkeyIndicator returns the marker drawn at the top-right corner of the active
+// window: a filled green square when the F12 toggle forces F-keys to the WM,
+// an empty square when they are handed to the program inside the window (auto).
+func (wm *WM) fkeyIndicator() (rune, tcell.Style) {
+	if wm.fKeyForceWMRead() {
+		return '■', tcell.StyleDefault.Foreground(tcell.ColorGreen)
+	}
+	return '□', tcell.StyleDefault.Foreground(tcell.ColorGray)
+}
+
+// drawFKeyIndicator paints the F-key mode marker on the top border of the
+// given rect (two cells left of the corner, so the frame corner stays intact).
+// Two cells are used because a single glyph is easy to miss; the marker is a
+// status light, not decoration.
+func (wm *WM) drawFKeyIndicator(screen tcell.Screen, x, y, w, h int) {
+	if w < 4 || h < 1 {
+		return
+	}
+	r, style := wm.fkeyIndicator()
+	screen.SetContent(x+w-3, y, r, nil, style)
+	screen.SetContent(x+w-2, y, r, nil, style)
 }
 
 // shouldPassFKey reports whether a plain F-key must be handed to the focused
-// shell instead of being consumed as a WM command. F12 is always the WM mode
-// switcher. In forced-WM mode nothing passes through; in auto mode F-keys pass
-// through only while a full-screen TUI (alt-screen) is running inside.
+// shell instead of being consumed as a WM command. F12 (the toggle) always
+// belongs to the WM. In forced-WM mode nothing passes through; otherwise a
+// full-screen TUI (alt-screen) in the focused window receives the key, while
+// at a plain prompt the F-keys remain WM commands.
 func (wm *WM) shouldPassFKey(e *tcell.EventKey) bool {
 	if e.Key() == tcell.KeyF12 {
 		return false
@@ -422,7 +475,9 @@ func (wm *WM) Draw(screen tcell.Screen) {
 		if ovf != nil {
 			ovf.SetRect(x, y, w, h)
 			ovf.Draw(screen)
+			return
 		}
+		wm.drawFKeyIndicator(screen, x, y, w, h)
 		return
 	}
 
@@ -438,14 +493,17 @@ func (wm *WM) Draw(screen tcell.Screen) {
 	}
 	mx, my := x+1, y+1
 	if t, ok := content.(titler); ok {
-		tag := wm.FKeyModeLabel()
+		prefix := ""
 		if sw, ok := content.(*shellWindow); ok && sw.inCopyMode() {
-			tag = "COPY · " + tag
+			prefix = "COPY · "
 		}
-		t.SetTitle(fmt.Sprintf(" %s [%d/%d] · F3 next · F4 close · %s ", title, act+1, n, tag))
+		t.SetTitle(fmt.Sprintf(" %s%s [%d/%d] · F3 next · F4 close ", prefix, title, act+1, n))
 	}
 	content.SetRect(mx, my, mw, mh)
 	content.Draw(screen)
+	if ovf == nil {
+		wm.drawFKeyIndicator(screen, mx, my, mw, mh)
+	}
 
 	// Modal overview on top of everything while it is open.
 	if ovf != nil {

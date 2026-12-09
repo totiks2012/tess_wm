@@ -160,6 +160,28 @@ func TestKeyBytesFunctionKeys(t *testing.T) {
 	}
 }
 
+// TestKeyBytesModifiedArrows proves modifiers survive the WM: inner programs
+// (arcturus_n, vim, mc) must receive Alt+Up as ESC[1;3A instead of a plain Up.
+func TestKeyBytesModifiedArrows(t *testing.T) {
+	cases := []struct {
+		key  tcell.Key
+		mod  tcell.ModMask
+		want string
+	}{
+		{tcell.KeyUp, tcell.ModAlt, "\x1b[1;3A"},
+		{tcell.KeyDown, tcell.ModAlt, "\x1b[1;3B"},
+		{tcell.KeyUp, tcell.ModAlt | tcell.ModShift, "\x1b[1;4A"},
+		{tcell.KeyDown, tcell.ModCtrl, "\x1b[1;5B"},
+		{tcell.KeyUp, tcell.ModNone, "\x1b[A"},
+	}
+	for _, c := range cases {
+		got := string(keyBytes(tcell.NewEventKey(c.key, 0, c.mod)))
+		if got != c.want {
+			t.Errorf("keyBytes(%v, mod=%v) = %q, want %q", c.key, c.mod, got, c.want)
+		}
+	}
+}
+
 // TestShellShouldRedraw proves the Task-2 throttle: only windows that want a
 // redraw (active, or all while the overview is open) trigger UI redraws;
 // background shells just buffer.
@@ -232,8 +254,8 @@ func TestF12ModeToggle(t *testing.T) {
 	if wm.shouldPassFKey(tcell.NewEventKey(tcell.KeyF2, 0, tcell.ModNone)) {
 		t.Fatal("forced-WM: F2 must not pass through even in a full-screen TUI")
 	}
-	if wm.FKeyModeLabel() != "F12: WM" {
-		t.Fatalf("label = %q, want %q", wm.FKeyModeLabel(), "F12: WM")
+	if wm.FKeyModeLabel() != "fkeys: WM" {
+		t.Fatalf("label = %q, want %q", wm.FKeyModeLabel(), "fkeys: WM")
 	}
 
 	wm.ToggleFKeyMode()

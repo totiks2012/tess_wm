@@ -4,21 +4,22 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
 
 const baseText = "Основное приложение.\n\n" +
-	"F2 — новое окно shell · F3 — следующее окно · F4 — закрыть окно · F6 — окно-виджет\n" +
-	"F5 — выбор/копирование мышью-с-клавиатуры (copy mode): стрелки/hjkl — курсор (включая историю), Space — выделять, Enter — копировать, Esc/q/F5 — выход\n" +
+	"F-клавиши — команды WM (текущие бинды ниже); Alt+Fn — всегда команда WM.\n" +
+	"copy mode: стрелки/hjkl — курсор, Space — выделять, Enter — копировать, Esc/q — выход\n" +
 	"ЛКМ-драг по тексту — выделить (история тоже), отпустить — в буфер; ЛКМ-клик — снять выделение\n" +
+	"Если программа включила mouse tracking, клики уходят в неё; Shift+драг — выделение текста tess\n" +
 	"PgUp/PgDn (Shift — тоже), Alt+k/j, колесо мыши (GUI) — прокрутка истории shell-окна\n" +
 	"Ctrl+Insert — копировать выделенное (после copy mode) · Shift+Insert — вставить из буфера · средняя кнопка мыши — вставить PRIMARY\n" +
-	"F7 — сохранить сессию · F8 — восстановить (в полноэкранной программе afm/mc/vim — Alt+F7/Alt+F8 или F12→WM)\n" +
-	"Сессия помнит программу на переднем плане (argv + каталог) и восстанавливает её best-effort; состояние внутри программы не сохраняется\n" +
-	"F9 — обзор окон (клик по миниатюре — вход)\n" +
-	"F12 — режим F-клавиш: auto (в полноэкранной программе F-клавиши уходят внутрь) / WM (всегда команды WM); Alt+Fn — всегда команды WM"
+	"Режим F-клавиш (F12): auto — в полноэкранной программе Fn уходят внутрь, на промпте — команды WM; WM — всегда команды WM.\n" +
+	"Индикатор справа вверху: ■■ зелёный — Fn у WM, □□ — Fn у программы окна. Alt+Fn — всегда WM.\n" +
+	"Сессия помнит программу на переднем плане (argv + каталог) и восстанавливает её best-effort; состояние внутри программы не сохраняется"
 
 // wmFKeyPassThrough reports whether an F-key must be handed to the focused
 // shell instead of being consumed as a WM command. This happens only while a
@@ -67,6 +68,18 @@ func fallbackNote(n int) string {
 }
 
 func main() {
+	bindings, err := loadFKeyBindings()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tess_wm:", err)
+		os.Exit(1)
+	}
+	style, err := loadEmulatorPalette(tessConfigPath())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tess_wm:", err)
+		os.Exit(1)
+	}
+	tessUIStyle = style
+
 	app := tview.NewApplication()
 	// Terminal-native paste (Ctrl+Shift+V / right-click) arrives as bracketed
 	// paste. With paste enabled tview collects it into one block and hands it to
@@ -85,8 +98,11 @@ func main() {
 	base := tview.NewTextView().SetText(baseText)
 	base.SetBorder(true).SetTitle(" tess_wm (scrollback-шлифовка 2026-10) ")
 
+	helpText := baseText + "\n\nF-бинды: " + fkeyHelp(bindings)
+	base.SetText(helpText)
+
 	setStatus := func(s string) {
-		base.SetText(baseText + "\n\n" + s)
+		base.SetText(helpText + "\n\n" + s)
 	}
 
 	wm := newWM(app, base)
@@ -98,60 +114,30 @@ func main() {
 		setStatus(fmt.Sprintf("restored: %d window(s) from %s%s", len(wins), sessionFilePath(), fallbackNote(fb)))
 	}
 
+	// Apply the active window's requested font (OSC 777) to the host alacritty.
+	// Since tess draws only the active window, this behaves like a per-window
+	// font; the host terminal itself always has one grid and one font.
+	go func() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			wm.syncActiveFont()
+		}
+	}()
+
 	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		if event.Key() >= tcell.KeyF1 && event.Key() <= tcell.KeyF12 {
-			// F12 toggles the F-key policy and is always handled by the WM
-			// (even inside a full-screen program).
-			if event.Key() == tcell.KeyF12 {
-				wm.ToggleFKeyMode()
-				return nil
-			}
-			// In auto mode a full-screen TUI inside the focused shell
-			// (top/htop/mc/vim/less, detected via alt-screen) owns its
-			// F-keys; WM commands are reached with Alt+Fn. In forced-WM
-			// mode (F12) plain F-keys are always WM commands.
-			if wm.shouldPassFKey(event) {
+			action, bound := bindings[event.Key()]
+			if !bound {
 				return event
 			}
-			switch event.Key() {
-			case tcell.KeyF2:
-				wm.openShell()
-				return nil
-			case tcell.KeyF3:
-				wm.nextWindow()
-				return nil
-			case tcell.KeyF5:
-				wm.ToggleCopyMode()
-				return nil
-			case tcell.KeyF4:
-				wm.closeActive()
-				return nil
-			case tcell.KeyF6:
-				wm.openWidget()
-				return nil
-			case tcell.KeyF7:
-				wins := wm.snapshot()
-				if err := saveSession(sessionFilePath(), wins); err != nil {
-					setStatus("save error: " + err.Error())
-				} else {
-					setStatus(fmt.Sprintf("saved: %d window(s) (%s) → %s", len(wins), summarizeSession(wins), sessionFilePath()))
-				}
-				return nil
-			case tcell.KeyF8:
-				wins, err := loadSession(sessionFilePath())
-				if err != nil {
-					setStatus("restore error: " + err.Error())
-					return nil
-				}
-				fb := wm.restore(wins)
-				setStatus(fmt.Sprintf("restored: %d window(s) from %s%s", len(wins), sessionFilePath(), fallbackNote(fb)))
-				return nil
-			case tcell.KeyF9:
-				if wm.overviewOpen() {
-					wm.CloseOverview()
-				} else {
-					wm.OpenOverview()
-				}
+			// F12 (тумблер) всегда принадлежит WM. В остальных случаях в
+			// auto-режиме полноэкранная программа внутри окна получает Fn,
+			// а WM-команда доступна по Alt+Fn или после переключения F12.
+			if event.Key() != tcell.KeyF12 && wm.shouldPassFKey(event) {
+				return event
+			}
+			if runFKeyAction(action, wm, setStatus) {
 				return nil
 			}
 			return event

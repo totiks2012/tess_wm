@@ -16,6 +16,7 @@ import (
 
 	uv "github.com/charmbracelet/ultraviolet"
 	uvscreen "github.com/charmbracelet/ultraviolet/screen"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 	"github.com/gdamore/tcell/v2"
@@ -75,6 +76,48 @@ type shellWindow struct {
 	mouseSelCur     uv.Position
 	mouseSelVisible bool
 	mouseMoved      bool // false until the pointer left the click cell
+
+	// Mouse forwarding to the inner application. The VT emulator reports
+	// mouse mode changes through callbacks; when the program enables one of
+	// X10/1000/1001/1002/1003, tess stops using the left button for its own
+	// text selection and sends the events to the pty instead. Shift+drag
+	// remains the tess-selection escape hatch. Guarded by mouseMu, not w.mu
+	// (the callback runs while the pty reader holds w.mu).
+	mouseMu    sync.Mutex
+	mouseModes map[ansi.Mode]bool
+
+	// Font requested by the program in this window via OSC 777. Guarded by
+	// fontMu: the OSC callback runs while the pty reader holds w.mu.
+	fontMu     sync.Mutex
+	fontApp    string
+	fontSize   int
+	fontFamily string
+}
+
+// installFontCallback lets a program declare its preferred font. The sequence
+// is private to tess:
+//
+//	ESC ] 777 ; app=arcturus_n;size=18;family=DejaVu Sans Mono BEL
+//
+// The requested font is applied only while this window is active (and only
+// when the host terminal is alacritty with IPC available).
+func (w *shellWindow) installFontCallback() {
+	w.emu.RegisterOscHandler(777, func(data []byte) bool {
+		app, size, family, ok := parseFontOSC(data)
+		if ok {
+			w.fontMu.Lock()
+			w.fontApp, w.fontSize, w.fontFamily = app, size, family
+			w.fontMu.Unlock()
+		}
+		return true
+	})
+}
+
+// requestedFont returns the last font requested by the program in this window.
+func (w *shellWindow) requestedFont() (app string, size int, family string) {
+	w.fontMu.Lock()
+	defer w.fontMu.Unlock()
+	return w.fontApp, w.fontSize, w.fontFamily
 }
 
 // newShellWindow starts an interactive bash in the given directory.
@@ -114,11 +157,14 @@ func newPTYWindow(app *tview.Application, argv []string, dir string, onExit func
 		onExit:      onExit,
 		wantsRedraw: wantsRedraw,
 		emu:         vt.NewSafeEmulator(80, 24),
+		mouseModes:  make(map[ansi.Mode]bool),
 	}
+	w.installFontCallback()
 	// We render our own scrollback-aware viewport, so keep a generous VT
 	// scrollback for viewing long output (dmesg/logs/git log). 2000 lines
 	// bound that to a reasonable amount of memory per window.
 	w.emu.SetScrollbackSize(2000)
+	w.installMouseCallbacks()
 	title := programTitle(argv)
 	if title == "bash" {
 		title = "shell"
@@ -129,7 +175,7 @@ func newPTYWindow(app *tview.Application, argv []string, dir string, onExit func
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "TESS_WM=1")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("pty start: %w", err)
@@ -527,7 +573,7 @@ func (w *shellWindow) drawCopyOverlay(screen tcell.Screen, ox, oy, ow, oh int, a
 		w.paintSelRect(screen, ox, oy, ow, oh, anchor, cpos)
 	}
 	// A one-line hint at the top so the keyboard is discoverable.
-	const hint = " COPY · стрелки/hjkl — курсор · Space — выделять · Enter — копировать · Esc/q/F5 — выход "
+	const hint = " COPY · стрелки/hjkl — курсор · Space — выделять · Enter — копировать · Esc/q — выход "
 	runes := []rune(hint)
 	st := tcell.StyleDefault.Background(tcell.ColorBlack).Foreground(tcell.ColorWhite).Bold(true)
 	for x := 0; x < ow; x++ {
@@ -647,16 +693,216 @@ func (w *shellWindow) handleScrollKey(event *tcell.EventKey) bool {
 	return false
 }
 
+// installMouseCallbacks teaches the shell window which mouse modes the inner
+// application has enabled. The VT emulator fires these callbacks while parsing
+// the pty output, before any user event can be routed to the window.
+func (w *shellWindow) installMouseCallbacks() {
+	if w.emu == nil {
+		return
+	}
+	if w.mouseModes == nil {
+		w.mouseModes = make(map[ansi.Mode]bool)
+	}
+	w.emu.SetCallbacks(vt.Callbacks{
+		EnableMode: func(mode ansi.Mode) {
+			if !isMouseMode(mode) {
+				return
+			}
+			w.mouseMu.Lock()
+			w.mouseModes[mode] = true
+			w.mouseMu.Unlock()
+		},
+		DisableMode: func(mode ansi.Mode) {
+			if !isMouseMode(mode) {
+				return
+			}
+			w.mouseMu.Lock()
+			delete(w.mouseModes, mode)
+			w.mouseMu.Unlock()
+		},
+	})
+}
+
+func isMouseMode(mode ansi.Mode) bool {
+	switch mode {
+	case ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
+		ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent, ansi.ModeMouseExtSgr:
+		return true
+	}
+	return false
+}
+
+// hasMouseTracking reports whether the inner program asked for mouse events.
+// SGR (1006) alone only selects the encoding and does not enable tracking.
+func (w *shellWindow) hasMouseTracking() bool {
+	w.mouseMu.Lock()
+	defer w.mouseMu.Unlock()
+	for _, mode := range []ansi.Mode{
+		ansi.ModeMouseX10, ansi.ModeMouseNormal, ansi.ModeMouseHighlight,
+		ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent,
+	} {
+		if w.mouseModes[mode] {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *shellWindow) mouseMotionModes() (button, any bool) {
+	w.mouseMu.Lock()
+	defer w.mouseMu.Unlock()
+	return w.mouseModes[ansi.ModeMouseButtonEvent], w.mouseModes[ansi.ModeMouseAnyEvent]
+}
+
+// selectionActive must be read under w.mu; forwarding is disabled while a
+// tess text selection is in progress.
+func (w *shellWindow) selectionActive() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.mouseSelActive
+}
+
+func uvMouseMods(mod tcell.ModMask) uv.KeyMod {
+	var result uv.KeyMod
+	if mod&tcell.ModShift != 0 {
+		result |= uv.ModShift
+	}
+	if mod&tcell.ModAlt != 0 {
+		result |= uv.ModAlt
+	}
+	if mod&tcell.ModCtrl != 0 {
+		result |= uv.ModCtrl
+	}
+	return result
+}
+
+func uvMouseButton(buttons tcell.ButtonMask) uv.MouseButton {
+	switch {
+	case buttons&tcell.Button1 != 0:
+		return uv.MouseLeft
+	case buttons&tcell.Button2 != 0:
+		return uv.MouseRight
+	case buttons&tcell.Button3 != 0:
+		return uv.MouseMiddle
+	case buttons&tcell.WheelUp != 0:
+		return uv.MouseWheelUp
+	case buttons&tcell.WheelDown != 0:
+		return uv.MouseWheelDown
+	case buttons&tcell.WheelLeft != 0:
+		return uv.MouseWheelLeft
+	case buttons&tcell.WheelRight != 0:
+		return uv.MouseWheelRight
+	default:
+		return uv.MouseNone
+	}
+}
+
+// forwardMouse translates a tview/tcell mouse action into the VT emulator's
+// input stream. It returns consumed=false when the event is not ours (outside
+// the inner rect, Shift held for tess selection, or tracking disabled).
+func (w *shellWindow) forwardMouse(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
+	if event == nil || event.Modifiers()&tcell.ModShift != 0 {
+		return false, nil
+	}
+	if !w.hasMouseTracking() {
+		return false, nil
+	}
+	sx, sy := event.Position()
+	ix, iy, iw, ih := w.GetInnerRect()
+	if iw <= 0 || ih <= 0 || sx < ix || sx >= ix+iw || sy < iy || sy >= iy+ih {
+		return false, nil
+	}
+	cx, cy := sx-ix, sy-iy
+	mod := uvMouseMods(event.Modifiers())
+	sendClick := func(button uv.MouseButton) {
+		if setFocus != nil {
+			setFocus(w)
+		}
+		w.emu.SendMouse(uv.MouseClickEvent(uv.Mouse{X: cx, Y: cy, Button: button, Mod: mod}))
+	}
+	sendRelease := func(button uv.MouseButton) {
+		w.emu.SendMouse(uv.MouseReleaseEvent(uv.Mouse{X: cx, Y: cy, Button: button, Mod: mod}))
+	}
+	sendDouble := func(button uv.MouseButton) {
+		sendClick(button)
+		sendRelease(button)
+	}
+
+	switch action {
+	case tview.MouseMove:
+		button, any := w.mouseMotionModes()
+		if !any && (!button || event.Buttons() == tcell.ButtonNone) {
+			return true, nil
+		}
+		w.emu.SendMouse(uv.MouseMotionEvent(uv.Mouse{
+			X: cx, Y: cy, Button: uvMouseButton(event.Buttons()), Mod: mod,
+		}))
+		return true, nil
+	case tview.MouseLeftDown:
+		sendClick(uv.MouseLeft)
+		return true, w
+	case tview.MouseLeftUp:
+		sendRelease(uv.MouseLeft)
+		return true, nil
+	case tview.MouseLeftDoubleClick:
+		sendDouble(uv.MouseLeft)
+		return true, nil
+	case tview.MouseLeftClick:
+		// Down/up were already forwarded; tview synthesizes this after up.
+		return true, nil
+	case tview.MouseMiddleDown:
+		sendClick(uv.MouseMiddle)
+		return true, w
+	case tview.MouseMiddleUp:
+		sendRelease(uv.MouseMiddle)
+		return true, nil
+	case tview.MouseMiddleDoubleClick:
+		sendDouble(uv.MouseMiddle)
+		return true, nil
+	case tview.MouseMiddleClick:
+		return true, nil
+	case tview.MouseRightDown:
+		sendClick(uv.MouseRight)
+		return true, w
+	case tview.MouseRightUp:
+		sendRelease(uv.MouseRight)
+		return true, nil
+	case tview.MouseRightDoubleClick:
+		sendDouble(uv.MouseRight)
+		return true, nil
+	case tview.MouseRightClick:
+		return true, nil
+	case tview.MouseScrollUp, tview.MouseScrollDown, tview.MouseScrollLeft, tview.MouseScrollRight:
+		var button uv.MouseButton
+		switch action {
+		case tview.MouseScrollUp:
+			button = uv.MouseWheelUp
+		case tview.MouseScrollDown:
+			button = uv.MouseWheelDown
+		case tview.MouseScrollLeft:
+			button = uv.MouseWheelLeft
+		default:
+			button = uv.MouseWheelRight
+		}
+		w.emu.SendMouse(uv.MouseWheelEvent(uv.Mouse{X: cx, Y: cy, Button: button, Mod: mod}))
+		return true, nil
+	}
+	return false, nil
+}
+
 // MouseHandler wires up terminal-style mouse interaction:
 //
-//   - left-button drag — select a rectangle of screen/scrollback text. On
-//     release the selection is copied to the CLIPBOARD + PRIMARY and stays
+//   - if the inner program enabled mouse tracking (X10/1000/1001/1002/1003),
+//     clicks/wheel/motion are forwarded to its pty and tess does not select;
+//   - Shift+left drag always selects a rectangle of screen/scrollback text.
+//     On release the selection is copied to CLIPBOARD + PRIMARY and stays
 //     highlighted until the next click (plain click clears it);
 //   - middle button — paste the PRIMARY selection into the shell. While this
 //     app's mouse tracking is enabled, terminals suppress their native
 //     middle-click paste and hand the button event to the app instead — so we
 //     read the selection via a clipboard tool and inject it into the pty;
-//   - wheel — scroll the viewport through the scrollback;
+//   - wheel — scroll the viewport through the scrollback when the inner
+//     program did not ask for the wheel itself;
 //   - everything else keeps the Box default (left-click focus).
 //
 // The drag is implemented with tview's mouse capture: on MouseLeftDown we
@@ -665,6 +911,11 @@ func (w *shellWindow) handleScrollKey(event *tcell.EventKey) bool {
 func (w *shellWindow) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
 	boxDefault := w.Box.MouseHandler()
 	return w.Box.WrapMouseHandler(func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
+		if !w.selectionActive() {
+			if consumed, capture := w.forwardMouse(action, event, setFocus); consumed {
+				return true, capture
+			}
+		}
 		if action == tview.MouseScrollUp || action == tview.MouseScrollDown {
 			if !w.InRect(event.Position()) {
 				return false, nil
@@ -1181,6 +1432,28 @@ func (w *shellWindow) PasteHandler() func(string, func(tview.Primitive)) {
 	})
 }
 
+// csiCursor builds a cursor-key escape sequence. Without modifiers it returns
+// the classic form; with Shift/Alt/Ctrl it uses the xterm CSI 1;N form so the
+// program inside the shell receives the modifier (e.g. Alt+Up = ESC[1;3A).
+// Without this, tess used to strip modifiers from arrows and full-screen
+// programs could not distinguish Alt+Up from a plain Up.
+func csiCursor(base string, final byte, mod tcell.ModMask) []byte {
+	param := 1
+	if mod&tcell.ModShift != 0 {
+		param++
+	}
+	if mod&tcell.ModAlt != 0 {
+		param += 2
+	}
+	if mod&tcell.ModCtrl != 0 {
+		param += 4
+	}
+	if param == 1 {
+		return []byte(base)
+	}
+	return []byte(fmt.Sprintf("\x1b[1;%d%c", param, final))
+}
+
 // keyBytes translates a tcell key event into the byte sequence a shell expects.
 func keyBytes(e *tcell.EventKey) []byte {
 	switch e.Key() {
@@ -1201,17 +1474,17 @@ func keyBytes(e *tcell.EventKey) []byte {
 	case tcell.KeyEscape:
 		return []byte{0x1b}
 	case tcell.KeyUp:
-		return []byte("\x1b[A")
+		return csiCursor("\x1b[A", 'A', e.Modifiers())
 	case tcell.KeyDown:
-		return []byte("\x1b[B")
+		return csiCursor("\x1b[B", 'B', e.Modifiers())
 	case tcell.KeyRight:
-		return []byte("\x1b[C")
+		return csiCursor("\x1b[C", 'C', e.Modifiers())
 	case tcell.KeyLeft:
-		return []byte("\x1b[D")
+		return csiCursor("\x1b[D", 'D', e.Modifiers())
 	case tcell.KeyHome:
-		return []byte("\x1b[H")
+		return csiCursor("\x1b[H", 'H', e.Modifiers())
 	case tcell.KeyEnd:
-		return []byte("\x1b[F")
+		return csiCursor("\x1b[F", 'F', e.Modifiers())
 	case tcell.KeyInsert:
 		return []byte("\x1b[2~")
 	case tcell.KeyDelete:
@@ -1291,10 +1564,10 @@ func (widthMethod) StringWidth(s string) int {
 func toTcellStyle(s uv.Style) tcell.Style {
 	st := tcell.StyleDefault
 	if s.Fg != nil {
-		st = st.Foreground(toTcellColor(s.Fg))
+		st = st.Foreground(toTcellColor(resolveAnsiColor(s.Fg, s.Attrs&uv.AttrBold != 0)))
 	}
 	if s.Bg != nil {
-		st = st.Background(toTcellColor(s.Bg))
+		st = st.Background(toTcellColor(resolveAnsiColor(s.Bg, false)))
 	}
 	if s.Attrs&uv.AttrBold != 0 {
 		st = st.Bold(true)

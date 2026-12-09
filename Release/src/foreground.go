@@ -91,6 +91,75 @@ func isShellProgram(arg0 string) bool {
 	return false
 }
 
+// isTransientSelector reports whether argv[0] is an interactive selection UI
+// (fzf and friends). Such a program's /proc argv carries pipes, temporary
+// files and --bind callbacks, so replaying it from a saved session is
+// meaningless. When one owns the foreground, the useful thing to remember is
+// the wrapper that launched it (e.g. `me int`), not the selector itself.
+func isTransientSelector(arg0 string) bool {
+	name := strings.ToLower(filepath.Base(arg0))
+	name = strings.TrimPrefix(name, "-")
+	switch name {
+	case "fzf", "fzf-tmux", "fzy", "sk", "sk-tmux", "percol":
+		return true
+	}
+	return false
+}
+
+// unwrapScriptArgv turns the kernel's interpreter argv for an executable
+// script (`bash /path/script arg...`) back into the command the user actually
+// ran (`/path/script arg...`). It returns nil when argv is not an interpreter
+// invocation of a script (plain `bash`, nested shell, `bash -c '...'`).
+func unwrapScriptArgv(argv []string) []string {
+	if len(argv) < 2 || !isShellProgram(argv[0]) {
+		return nil
+	}
+	if strings.HasPrefix(argv[1], "-") {
+		return nil
+	}
+	return argv[1:]
+}
+
+// selectorInGroup returns a foreground process that is an interactive
+// selector (fzf). When one is present, the session should fall back to the
+// wrapper command that launched it.
+func selectorInGroup(members []procStat, argvFor func(int) []string) (procStat, bool) {
+	for _, m := range members {
+		argv := argvFor(m.PID)
+		if len(argv) > 0 && isTransientSelector(argv[0]) {
+			return m, true
+		}
+	}
+	return procStat{}, false
+}
+
+// wrapperScriptAbove walks the /proc parent chain from the selector up towards
+// the pty shell and returns the outermost script invocation — the command the
+// user typed, e.g. `me int`. If the selector was started directly (no wrapper
+// script), it returns false and the caller saves a plain shell slot instead.
+func wrapperScriptAbove(selectorPID, shellPID int, argvFor func(int) []string) (int, []string, bool) {
+	pid := selectorPID
+	bestPID := 0
+	var best []string
+	for step := 0; step < 64; step++ {
+		st, err := readProcStat(pid)
+		if err != nil {
+			break
+		}
+		parent := st.PPID
+		if parent <= 1 || parent == pid || parent == shellPID {
+			break
+		}
+		if argv := argvFor(parent); len(argv) > 0 {
+			if script := unwrapScriptArgv(argv); script != nil && !isTransientSelector(script[0]) {
+				bestPID, best = parent, script
+			}
+		}
+		pid = parent
+	}
+	return bestPID, best, best != nil
+}
+
 // pickForeground chooses the program that represents a foreground process
 // group. Wrappers such as `me afm` (bash -> afm) or `sh -c '...'` put several
 // processes in one pgrp, so prefer a non-shell member: first a direct child of
@@ -146,13 +215,33 @@ func foregroundJob(shellPID int) (argv []string, cwd string, atPrompt bool) {
 		return own, cwd, false
 	}
 	st, err := readProcStat(shellPID)
-	if err != nil || st.TPGID <= 0 || st.TPGID == st.PGRP {
-		return nil, "", true
-	}
-	pgid := st.TPGID
-	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, "", true
+	}
+	if st.TPGID > 0 && st.TPGID != st.PGRP {
+		if argv, cwd, ok := foregroundMembers(shellPID, st.TPGID); ok {
+			return argv, cwd, false
+		}
+	}
+	// No terminal-owning foreground job. That is either a genuine prompt or a
+	// synchronous command substitution (`_x=$(command me int)`, as the me
+	// shell function does): bash keeps command substitutions in the shell's
+	// own process group, so tpgid == pgrp and only a descendant walk can find
+	// the running selector. Remember the wrapper the user typed.
+	if pid, cmd, ok := descendantSelectorWrapper(shellPID); ok {
+		cwd, _ = os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		return cmd, cwd, false
+	}
+	return nil, "", true
+}
+
+// foregroundMembers resolves the program of a normal foreground process group
+// (tpgid != pgrp). ok is false when the group contains nothing restorable (a
+// prompt, a nested shell, or a bare selector with no wrapper).
+func foregroundMembers(shellPID, pgid int) (argv []string, cwd string, ok bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, "", false
 	}
 	var members []procStat
 	for _, ent := range entries {
@@ -170,15 +259,95 @@ func foregroundJob(shellPID int) (argv []string, cwd string, atPrompt bool) {
 		members = append(members, mst)
 	}
 	if len(members) == 0 {
-		return nil, "", true
+		return nil, "", false
+	}
+	// A wrapper script (me/…) that launched an interactive selector (fzf) is
+	// what the user wants restored: the selector's own argv cannot be replayed.
+	// Save the wrapper command (`me int`) instead of fzf.
+	if sel, found := selectorInGroup(members, procCmdline); found {
+		if pid, cmd, found := wrapperScriptAbove(sel.PID, shellPID, procCmdline); found {
+			cwd, _ = os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+			return cmd, cwd, true
+		}
 	}
 	pick, isProg := pickForeground(members, procCmdline)
 	argv = procCmdline(pick.PID)
 	if len(argv) == 0 {
-		return nil, "", true
+		return nil, "", false
+	}
+	if isProg && isTransientSelector(argv[0]) {
+		// Only a selector in the foreground (no wrapper to remember): nothing
+		// is replayable, so save a plain shell in the current directory.
+		return nil, "", false
 	}
 	cwd, _ = os.Readlink(fmt.Sprintf("/proc/%d/cwd", pick.PID))
-	return argv, cwd, !isProg
+	return argv, cwd, isProg
+}
+
+// childPIDs lists the direct children of pid. /proc/<pid>/task/<pid>/children
+// is exact and cheap; older kernels fall back to a full /proc scan.
+func childPIDs(pid int) []int {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
+	if err != nil {
+		data, err = os.ReadFile(fmt.Sprintf("/proc/%d/children", pid))
+	}
+	if err != nil {
+		return childrenByScan(pid)
+	}
+	fields := strings.Fields(string(data))
+	out := make([]int, 0, len(fields))
+	for _, f := range fields {
+		if n, err := strconv.Atoi(f); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// childrenByScan is the /proc/<pid>/children fallback: scan every process's
+// PPID. Used only on kernels without the children file.
+func childrenByScan(pid int) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var out []int
+	for _, ent := range entries {
+		n, err := strconv.Atoi(ent.Name())
+		if err != nil {
+			continue
+		}
+		if st, err := readProcStat(n); err == nil && st.PPID == pid {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// descendantSelectorWrapper walks the shell's process descendants looking for
+// a running interactive selector (fzf) and returns the outermost wrapper
+// script above it, i.e. the command the user typed (`me int`). It covers the
+// command-substitution case where tpgid never leaves the shell's process
+// group. The walk is breadth-first and bounded.
+func descendantSelectorWrapper(shellPID int) (int, []string, bool) {
+	queue := childPIDs(shellPID)
+	seen := make(map[int]bool)
+	for steps := 0; steps < 4096 && len(queue) > 0; steps++ {
+		pid := queue[0]
+		queue = queue[1:]
+		if seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		if argv := procCmdline(pid); len(argv) > 0 && isTransientSelector(argv[0]) {
+			if wpid, cmd, ok := wrapperScriptAbove(pid, shellPID, procCmdline); ok {
+				return wpid, cmd, true
+			}
+			return 0, nil, false
+		}
+		queue = append(queue, childPIDs(pid)...)
+	}
+	return 0, nil, false
 }
 
 // Foreground reports the program currently in the foreground of this window's
